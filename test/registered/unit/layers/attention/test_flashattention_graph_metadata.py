@@ -20,6 +20,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -91,19 +92,27 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
     the flattened draft query tensor.
     """
 
+    @staticmethod
     def _make_backend(
-        self, *, algorithm, is_draft_worker, sample_from_anchor, fa_impl_ver
+        *,
+        algorithm,
+        is_draft_worker,
+        sample_from_anchor,
+        fa_impl_ver,
+        runner=None,
+        num_draft_tokens=8,
     ):
         spec = SimpleNamespace(
             speculative_algorithm=algorithm.name,
             speculative_eagle_topk=None,
-            speculative_num_draft_tokens=8,
+            speculative_num_draft_tokens=num_draft_tokens,
         )
-        runner = _DraftWidthModelRunner(
-            algorithm=algorithm,
-            is_draft_worker=is_draft_worker,
-            sample_from_anchor=sample_from_anchor,
-        )
+        if runner is None:
+            runner = _DraftWidthModelRunner(
+                algorithm=algorithm,
+                is_draft_worker=is_draft_worker,
+                sample_from_anchor=sample_from_anchor,
+            )
         parallel = SimpleNamespace(
             attn_cp_size=1,
             attn_tp_size=1,
@@ -235,6 +244,100 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
 
 
 class TestFlashAttentionGraphMetadata(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA graph replay requires CUDA")
+    def test_ragged_verify_metadata_replay(self):
+        device = torch.device("cuda")
+        bs, width, tier, page_size = 4, 4, 8, 16
+        algorithm = SpeculativeAlgorithm.DSPARK
+        runner = _DraftWidthModelRunner(
+            algorithm=algorithm, is_draft_worker=False, sample_from_anchor=False
+        )
+        runner.device = device
+        runner.page_size = page_size
+        row_width = runner.req_to_token_pool.row_width
+        tokens = torch.arange(bs * row_width, dtype=torch.int32).view(bs, row_width)
+        tokens[0].zero_()  # Padded requests use the sink row.
+        runner.req_to_token_pool.req_to_token = tokens.to(device)
+        runner.token_to_kv_pool.id_spaces = _plain_id_spaces
+        runner.runner_ids = RunnerIds(
+            req_to_token=runner.req_to_token_pool.req_to_token,
+            token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
+            token_to_kv_pool=runner.token_to_kv_pool,
+            page_size=page_size,
+            device=device,
+        )
+        backend = TestFlashAttentionDraftWidth._make_backend(
+            algorithm=algorithm,
+            is_draft_worker=False,
+            sample_from_anchor=False,
+            fa_impl_ver=3,
+            runner=runner,
+            num_draft_tokens=width,
+        )
+        mode = ForwardMode.TARGET_VERIFY
+        backend.init_cuda_graph_state(max_bs=bs, max_num_tokens=tier)
+        metadata, _ = backend._bind_metadata_buffers(bs, tier, None, mode, None, device)
+
+        cases = (
+            ([4, 4], [4, 4, 0, 0], [1, 2, 0, 0], [29, 14, 15, 0]),
+            ([1, 3], [1, 3, 2, 2], [2, 3, 0, 0], [15, 30, 15, 0]),
+            ([3, 4], [3, 4, 1, 0], [3, 1, 0, 0], [30, 45, 16, 0]),
+        )
+        initial_verify, _, initial_rows, initial_prefix = cases[0]
+        verify_lens = torch.tensor(initial_verify, dtype=torch.int32, device=device)
+        req_pool_indices = torch.tensor(initial_rows, device=device)
+        seq_lens = torch.tensor(initial_prefix, device=device)
+        layout = RaggedVerifyLayout.from_verify_lens_device(
+            verify_lens=verify_lens, graph_num_tokens=tier
+        )
+
+        def apply_metadata():
+            backend._apply_cuda_graph_metadata(
+                plan=None,
+                bs=bs,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                encoder_lens=None,
+                forward_mode=mode,
+                spec_info=None,
+                seq_lens_cpu=None,
+                ragged_verify_layout=layout,
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            apply_metadata()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            apply_metadata()
+
+        metadata.page_table.fill_(-99)
+        expected_table = torch.full(metadata.page_table.shape, -99, dtype=torch.int32)
+        for live, padded, rows, prefixes in cases:
+            with self.subTest(verify_lens=live):
+                verify_lens.copy_(torch.tensor(live, device=device))
+                req_pool_indices.copy_(torch.tensor(rows, device=device))
+                seq_lens.copy_(torch.tensor(prefixes, device=device))
+                graph.replay()
+
+                q = torch.tensor(padded, dtype=torch.int32)
+                k = q + torch.tensor(prefixes, dtype=torch.int32)
+                torch.testing.assert_close(metadata.cache_seqlens_int32.cpu(), k)
+                for actual, lengths in (
+                    (metadata.cu_seqlens_q, q),
+                    (metadata.cu_seqlens_k, k),
+                ):
+                    expected = torch.nn.functional.pad(lengths.cumsum(0).int(), (1, 0))
+                    torch.testing.assert_close(actual.cpu(), expected)
+                for slot, (row, length) in enumerate(zip(rows, k.tolist())):
+                    pages = (length + page_size - 1) // page_size
+                    expected_table[slot, :pages] = (
+                        tokens[row, : pages * page_size : page_size] // page_size
+                    )
+                torch.testing.assert_close(metadata.page_table.cpu(), expected_table)
+
     def test_full_prefill_swa_buffer_uses_capture_token_capacity(self):
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
         backend.full_cg_prefill_metadata = None

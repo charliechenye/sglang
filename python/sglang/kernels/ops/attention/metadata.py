@@ -260,6 +260,8 @@ def _resolve_metadata_page_ids(
 def _fused_decode_metadata_kernel(
     seq_lens,
     seq_lens_stride_0,
+    seq_len_deltas,
+    seq_len_deltas_stride_0,
     req_to_token,
     req_to_token_stride_0,
     req_to_token_stride_1,
@@ -297,6 +299,8 @@ def _fused_decode_metadata_kernel(
         acc = 0
         for idx in range(B):
             seq = tl.load(seq_lens + idx * seq_lens_stride_0)
+            if seq_len_deltas is not None:
+                seq += tl.load(seq_len_deltas + idx * seq_len_deltas_stride_0)
             val = (seq + SEQ_LEN_DELTA).to(tl.int32)
             tl.store(cache_seqlens_int32 + idx * cache_seqlens_int32_stride_0, val)
             tl.store(cu_seqlens_k + idx * cu_seqlens_k_stride_0, acc)
@@ -309,6 +313,8 @@ def _fused_decode_metadata_kernel(
         return
 
     seq_len = tl.load(seq_lens + pid_b * seq_lens_stride_0).to(tl.int32)
+    if seq_len_deltas is not None:
+        seq_len += tl.load(seq_len_deltas + pid_b * seq_len_deltas_stride_0)
     num_live_pages = tl.minimum(
         tl.cdiv(seq_len + SEQ_LEN_DELTA, PAGE_SIZE), max_seq_pages
     )
@@ -583,6 +589,8 @@ def normal_decode_set_metadata(
     full_v2p: Optional[torch.Tensor] = None,
     swa_v2p: Optional[torch.Tensor] = None,
     zero_tail: bool = False,
+    *,
+    seq_len_deltas: Optional[torch.Tensor] = None,
 ):
     """Fill sequence lengths, their prefix sum and page tables in one launch.
 
@@ -592,8 +600,10 @@ def normal_decode_set_metadata(
     Supply exactly one SWA mapping when writing ``swa_page_table``. Mappings
     are read on device on every invocation, including CUDA graph replay.
 
-    Only the live prefix (ceil((seq_len + delta) / page_size)) is rewritten
-    by default; consumers must bound reads by ``cache_seqlens_int32``.
+    The optional device tensor ``seq_len_deltas`` adds a per-row delta on top
+    of the scalar ``seq_len_delta``. By default, only the live prefix
+    (ceil(effective length / page_size)) is rewritten, and consumers must
+    bound reads by ``cache_seqlens_int32``.
     ``zero_tail=True`` also clears columns up to ``max_seq_pages`` to zero,
     independently of address translation. ``skip_page_table=True`` leaves
     both page tables untouched and computes only lengths and the prefix sum.
@@ -622,6 +632,8 @@ def normal_decode_set_metadata(
     _fused_decode_metadata_kernel[grid](
         seq_lens,
         seq_lens.stride(0),
+        seq_len_deltas,
+        seq_len_deltas.stride(0) if seq_len_deltas is not None else 0,
         req_to_token,
         req_to_token.stride(0),
         req_to_token.stride(1),

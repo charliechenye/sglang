@@ -26,7 +26,15 @@ class TestDecodeMetadataMapping(CustomTestCase):
             ):
                 self._check_tables(ps, mapped_full, swa_kind, zero_tail)
 
-    def _check_tables(self, ps, mapped_full, swa_kind, zero_tail):
+    def test_mapping_and_tail_policy_with_per_row_deltas(self):
+        for ps, swa_kind, zero_tail in ((1, "token", False), (128, "page", True)):
+            with self.subTest(ps=ps, swa=swa_kind, zero_tail=zero_tail):
+                seq_len_deltas = torch.tensor(
+                    [ps, 0, ps + 1, 0, 0, 0], device="cuda", dtype=torch.int32
+                )[::2]
+                self._check_tables(ps, True, swa_kind, zero_tail, seq_len_deltas)
+
+    def _check_tables(self, ps, mapped_full, swa_kind, zero_tail, seq_len_deltas=None):
         device = "cuda"
         bs, width, delta, sentinel = 3, 300, 3, -17
         # Use strided inputs/outputs and mappings: graph replay must read the
@@ -73,8 +81,11 @@ class TestDecodeMetadataMapping(CustomTestCase):
             full_v2p=full_map,
             swa_v2p=swa_map,
             zero_tail=zero_tail,
+            seq_len_deltas=seq_len_deltas,
         )
 
+        if seq_len_deltas is not None:
+            lengths = lengths + seq_len_deltas
         torch.testing.assert_close(cache_lens, lengths)
         torch.testing.assert_close(cu_lens[1:], lengths.cumsum(0).int())
         self.assertEqual(cu_lens[0].item(), 0)
@@ -104,9 +115,20 @@ class TestDecodeMetadataMapping(CustomTestCase):
             torch.testing.assert_close(storage, want)
 
     def test_lengths_only_leaves_tables_untouched(self):
-        for ps, skip in itertools.product((1, 128), (False, True)):
-            with self.subTest(ps=ps, skip=skip):
+        cases = [
+            (ps, skip, False) for ps, skip in itertools.product((1, 128), (False, True))
+        ]
+        cases += [(1, True, True), (128, False, True)]
+        for ps, skip, per_row in cases:
+            with self.subTest(ps=ps, skip=skip, per_row=per_row):
                 seq_lens = torch.tensor([0, 9, 130], device="cuda")
+                seq_len_deltas = (
+                    torch.tensor(
+                        [ps, 0, ps + 1, 0, 0, 0], device="cuda", dtype=torch.int32
+                    )[::2]
+                    if per_row
+                    else None
+                )
                 cache_lens = torch.empty(3, device="cuda", dtype=torch.int32)
                 cu_lens = torch.empty(4, device="cuda", dtype=torch.int32)
                 table = torch.full((3, 4), 23, device="cuda", dtype=torch.int32)
@@ -125,11 +147,14 @@ class TestDecodeMetadataMapping(CustomTestCase):
                     full_to_swa_index_mapping=torch.arange(4 * ps, device="cuda"),
                     skip_page_table=skip,
                     zero_tail=True,
+                    seq_len_deltas=seq_len_deltas,
                 )
-                torch.testing.assert_close(cache_lens, (seq_lens + 3).int())
+                lengths = (seq_lens + 3).int()
+                if seq_len_deltas is not None:
+                    lengths += seq_len_deltas
+                torch.testing.assert_close(cache_lens, lengths)
                 torch.testing.assert_close(
-                    cu_lens,
-                    torch.tensor([0, 3, 15, 148], device="cuda", dtype=torch.int32),
+                    cu_lens, torch.nn.functional.pad(lengths.cumsum(0).int(), (1, 0))
                 )
                 torch.testing.assert_close(table, torch.full_like(table, 23))
                 torch.testing.assert_close(swa_table, table)

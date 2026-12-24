@@ -3743,6 +3743,8 @@ class FlashAttentionBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         seq_len_delta: int,
+        *,
+        seq_len_deltas: Optional[torch.Tensor] = None,
     ) -> None:
         """Fill `cache_seqlens_int32`, `cu_seqlens_k` and the page table(s).
 
@@ -3769,6 +3771,7 @@ class FlashAttentionBackend(AttentionBackend):
                 else None
             ),
             skip_page_table=translated or ring,
+            seq_len_deltas=seq_len_deltas,
         )
         if ring:
             bs = int(req_pool_indices.numel())
@@ -3965,22 +3968,22 @@ class FlashAttentionBackend(AttentionBackend):
                 seq_lens = self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
                 if ragged_verify_layout is not None:
                     padded = ragged_verify_layout.padded_to_bucket(padded_bs=bs)
-                    geometry = build_ragged_target_verify_geometry(
-                        seq_lens=seq_lens, layout=padded
-                    )
-                    metadata.cu_seqlens_q.copy_(geometry.cu_seqlens_q)
-                    # Per-row verify lens; the builder re-derives
-                    # cache_seqlens from them at delta 0.
-                    verify_lens = geometry.cache_seqlens_int32
+                    metadata.cu_seqlens_q.copy_(padded.qo_indptr_device)
+                    verify_deltas = padded.verify_lens
                     verify_delta = 0
                 else:
-                    verify_lens = seq_lens
+                    verify_deltas = None
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
                 # max_seq_len_k keeps the value bound with the buffers.
                 self._set_decode_page_metadata(
-                    plan, metadata, req_pool_indices, verify_lens, verify_delta
+                    plan,
+                    metadata,
+                    req_pool_indices,
+                    seq_lens,
+                    verify_delta,
+                    seq_len_deltas=verify_deltas,
                 )
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
